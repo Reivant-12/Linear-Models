@@ -1,0 +1,830 @@
+---
+title: "FA7"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5
+)
+
+required_packages <- c("readxl", "dplyr", "ggplot2", "knitr", "kableExtra")
+new_packages <- required_packages[!(required_packages %in% installed.packages()[, "Package"])]
+if (length(new_packages) > 0) {
+  install.packages(new_packages, repos = "https://cloud.r-project.org")
+}
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+
+set.seed(1205)
+```
+
+# Introduction
+
+This assessment analyzes the Concrete Compressive Strength Dataset from the UCI Machine Learning Repository. The objective is to compare candidate multiple linear regression models, assess model uncertainty using Bayesian Model Averaging, evaluate predictive performance using cross-validation, and conduct a separate sample-splitting validation.
+
+The response variable is **Concrete Compressive Strength (MPa)**. The eight explanatory variables are Cement, Blast Furnace Slag, Fly Ash, Water, Superplasticizer, Coarse Aggregate, Fine Aggregate, and Age.
+
+**Methodological note:** The dataset is divided into training and validation samples before model selection. All exploratory model selection, all-subsets regression, BMA, and cross-validation are performed using the training sample only. The validation sample is reserved for the final confirmatory analysis and is not used to revise the selected model.
+
+# I. Dataset Preparation and Initial Model Specification
+
+## 1.1 Download and import the dataset
+
+The dataset is available from the UCI Machine Learning Repository:
+
+<https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength>
+
+The code below downloads the official UCI ZIP archive, extracts the Excel file, and imports the observations.
+
+```{r download-data}
+data_url <- "https://archive.ics.uci.edu/static/public/165/concrete+compressive+strength.zip"
+zip_file <- tempfile(fileext = ".zip")
+data_folder <- tempfile()
+dir.create(data_folder)
+
+download.file(data_url, zip_file, mode = "wb", quiet = TRUE)
+unzip(zip_file, exdir = data_folder)
+
+excel_file <- list.files(
+  data_folder,
+  pattern = "\\.xls[x]?$",
+  recursive = TRUE,
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(excel_file) == 0) {
+  stop("The Excel dataset was not found in the downloaded UCI archive.")
+}
+
+concrete_raw <- readxl::read_excel(excel_file[1])
+
+# Standardize the variable names for easier coding.
+concrete <- as.data.frame(concrete_raw)
+names(concrete) <- c(
+  "Cement",
+  "Blast_Furnace_Slag",
+  "Fly_Ash",
+  "Water",
+  "Superplasticizer",
+  "Coarse_Aggregate",
+  "Fine_Aggregate",
+  "Age",
+  "Compressive_Strength"
+)
+
+# Ensure all variables are numeric and remove incomplete observations, if any.
+concrete <- concrete %>%
+  mutate(across(everything(), as.numeric)) %>%
+  na.omit()
+
+dim(concrete)
+head(concrete)
+```
+
+## 1.2 Dataset description and variables
+
+The dataset contains measurements of concrete ingredients and the corresponding compressive strength. It has 1,030 observations, eight quantitative explanatory variables, and one continuous response variable.
+
+```{r dataset-description}
+variable_description <- data.frame(
+  Variable = names(concrete),
+  Role = c(rep("Explanatory variable", 8), "Response variable"),
+  Description = c(
+    "Cement content (kg/m^3)",
+    "Blast furnace slag content (kg/m^3)",
+    "Fly ash content (kg/m^3)",
+    "Water content (kg/m^3)",
+    "Superplasticizer content (kg/m^3)",
+    "Coarse aggregate content (kg/m^3)",
+    "Fine aggregate content (kg/m^3)",
+    "Age of concrete (days)",
+    "Concrete compressive strength (MPa)"
+  )
+)
+
+kable(variable_description, caption = "Description of the Dataset Variables") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r data-summary}
+summary(concrete)
+```
+
+## 1.3 Divide the data into training and validation samples
+
+A random 50/50 split is performed before model selection. A fixed random seed ensures reproducibility.
+
+```{r sample-split}
+set.seed(1205)
+
+n_total <- nrow(concrete)
+training_index <- sample(seq_len(n_total), size = floor(0.50 * n_total))
+
+train_data <- concrete[training_index, ]
+validation_data <- concrete[-training_index, ]
+
+cat("Total observations:", n_total, "\n")
+cat("Training observations:", nrow(train_data), "\n")
+cat("Validation observations:", nrow(validation_data), "\n")
+
+stopifnot(length(intersect(training_index, setdiff(seq_len(n_total), training_index))) == 0)
+```
+
+The training sample is used for all exploratory analyses and model selection. The validation sample is kept separate until Section VI.
+
+## 1.4 Specify and estimate the full multiple linear regression model
+
+The full model includes all eight explanatory variables:
+
+\[
+Y_i = \beta_0 + \beta_1X_{1i} + \cdots + \beta_8X_{8i} + \epsilon_i
+\]
+
+where \(Y_i\) represents concrete compressive strength and the \(X\)'s represent the eight concrete ingredients or age.
+
+```{r full-model}
+full_formula <- Compressive_Strength ~
+  Cement + Blast_Furnace_Slag + Fly_Ash + Water +
+  Superplasticizer + Coarse_Aggregate + Fine_Aggregate + Age
+
+full_model <- lm(full_formula, data = train_data)
+
+summary(full_model)
+```
+
+## 1.5 Initial model results
+
+```{r full-model-results}
+full_summary <- summary(full_model)
+
+full_coefficients <- as.data.frame(coef(full_summary))
+full_coefficients$Variable <- rownames(full_coefficients)
+rownames(full_coefficients) <- NULL
+
+full_coefficients <- full_coefficients %>%
+  select(Variable, Estimate, `Std. Error`, `t value`, `Pr(>|t|)`)
+
+kable(full_coefficients, digits = 4,
+      caption = "Full Multiple Linear Regression: Coefficient Estimates") %>%
+  kable_styling(full_width = FALSE)
+
+initial_fit <- data.frame(
+  Statistic = c("R-squared", "Adjusted R-squared", "Residual standard error"),
+  Value = c(
+    full_summary$r.squared,
+    full_summary$adj.r.squared,
+    full_summary$sigma
+  )
+)
+
+kable(initial_fit, digits = 4,
+      caption = "Initial Full Model Fit Statistics") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Interpretation:** The full model estimates the relationship between all eight explanatory variables and concrete compressive strength. The coefficient estimates describe the expected change in compressive strength associated with a one-unit increase in a predictor, holding the other predictors constant. The \(R^2\) measures the proportion of variation explained by the model, while adjusted \(R^2\) accounts for the number of predictors. The training-sample results are exploratory and will be compared with simpler candidate models.
+
+# II. Comparison of Model Selection Criteria
+
+## 2.1 Purpose and selection direction of each criterion
+
+The following criteria balance model fit and model complexity:
+
+- **Adjusted \(R^2\):** Measures explanatory power while penalizing unnecessary predictors. Higher values are preferred.
+- **Mallows' \(C_p\):** Compares a candidate model's bias and variance relative to the full model. Values near the number of estimated parameters are generally desirable.
+- **AIC:** Balances goodness of fit and model complexity. Lower values are preferred.
+- **AICc:** Corrects AIC for finite sample sizes. Lower values are preferred.
+- **BIC:** Penalizes model complexity more strongly than AIC in many sample-size settings. Lower values are preferred.
+
+## 2.2 Generate all candidate predictor subsets
+
+There are \(2^8 = 256\) possible predictor subsets, including the intercept-only model. The following function fits every possible subset using the training data.
+
+```{r all-subsets}
+predictors <- c(
+  "Cement",
+  "Blast_Furnace_Slag",
+  "Fly_Ash",
+  "Water",
+  "Superplasticizer",
+  "Coarse_Aggregate",
+  "Fine_Aggregate",
+  "Age"
+)
+
+make_formula <- function(vars) {
+  if (length(vars) == 0) {
+    as.formula("Compressive_Strength ~ 1")
+  } else {
+    reformulate(vars, response = "Compressive_Strength")
+  }
+}
+
+subset_list <- unlist(
+  lapply(0:length(predictors), function(k) {
+    if (k == 0) {
+      list(character(0))
+    } else {
+      combn(predictors, k, simplify = FALSE)
+    }
+  }),
+  recursive = FALSE
+)
+
+stopifnot(length(subset_list) == 256)
+
+n_train <- nrow(train_data)
+full_sigma2 <- deviance(full_model) / df.residual(full_model)
+
+model_results <- lapply(seq_along(subset_list), function(i) {
+  vars <- subset_list[[i]]
+  fit <- lm(make_formula(vars), data = train_data)
+
+  p <- length(coef(fit))  # Includes the intercept.
+  rss <- deviance(fit)
+  log_likelihood <- as.numeric(logLik(fit))
+
+  aic_value <- AIC(fit)
+  bic_value <- BIC(fit)
+  aicc_value <- aic_value + (2 * p * (p + 1)) / (n_train - p - 1)
+
+  cp_value <- rss / full_sigma2 - (n_train - 2 * p)
+
+  data.frame(
+    Model_ID = i,
+    Predictors = if (length(vars) == 0) "(Intercept only)" else paste(vars, collapse = ", "),
+    Model_Size = length(vars),
+    Parameters = p,
+    RSS = rss,
+    Adjusted_R2 = summary(fit)$adj.r.squared,
+    Mallows_Cp = cp_value,
+    AIC = aic_value,
+    AICc = aicc_value,
+    BIC = bic_value,
+    stringsAsFactors = FALSE
+  )
+})
+
+all_models <- bind_rows(model_results)
+
+dim(all_models)
+head(all_models)
+```
+
+## 2.3 Identify the preferred model under each criterion
+
+```{r criterion-comparison}
+best_adj_r2 <- all_models[which.max(all_models$Adjusted_R2), ]
+best_cp <- all_models[which.min(abs(all_models$Mallows_Cp - all_models$Parameters)), ]
+best_aic <- all_models[which.min(all_models$AIC), ]
+best_aicc <- all_models[which.min(all_models$AICc), ]
+best_bic <- all_models[which.min(all_models$BIC), ]
+
+criterion_comparison <- data.frame(
+  Criterion = c("Adjusted R-squared", "Mallows' Cp (closest to parameter count)",
+                "AIC", "AICc", "BIC"),
+  Selection_Direction = c("Maximize", "Minimize distance from parameter count",
+                          "Minimize", "Minimize", "Minimize"),
+  Model_ID = c(
+    best_adj_r2$Model_ID,
+    best_cp$Model_ID,
+    best_aic$Model_ID,
+    best_aicc$Model_ID,
+    best_bic$Model_ID
+  ),
+  Model_Size = c(
+    best_adj_r2$Model_Size,
+    best_cp$Model_Size,
+    best_aic$Model_Size,
+    best_aicc$Model_Size,
+    best_bic$Model_Size
+  ),
+  Selected_Predictors = c(
+    best_adj_r2$Predictors,
+    best_cp$Predictors,
+    best_aic$Predictors,
+    best_aicc$Predictors,
+    best_bic$Predictors
+  )
+)
+
+kable(criterion_comparison, caption = "Comparison of Model Selection Criteria") %>%
+  kable_styling(full_width = TRUE)
+```
+
+**Interpretation:** Adjusted \(R^2\) favors the model with the highest adjusted explanatory power. AIC and AICc favor models that balance fit and complexity using their respective penalties. BIC applies a sample-size-dependent complexity penalty. Mallows' \(C_p\) is assessed by comparing its value with the number of estimated parameters, including the intercept. Different criteria may select different models because they penalize complexity differently.
+
+## 2.4 Why \(R^2\) or individual p-values alone may be misleading
+
+Ordinary \(R^2\) cannot decrease when additional predictors are included, even when those predictors contribute little useful information. Selecting a model only by \(R^2\) may therefore favor unnecessarily complicated models. Individual p-values also do not directly compare the overall predictive performance or complexity of competing models. Furthermore, repeated testing across many possible subsets can increase the risk of selecting variables that appear significant by chance. Multiple criteria provide a broader assessment of model fit and complexity.
+
+# III. All-Subsets Regression and BIC Selection
+
+## 3.1 Calculate BIC for all 256 candidate models
+
+```{r bic-all-models}
+all_models <- all_models %>%
+  mutate(Delta_BIC = BIC - min(BIC))
+
+minimum_bic <- min(all_models$BIC)
+best_bic_model <- all_models %>%
+  filter(BIC == minimum_bic)
+
+cat("Minimum BIC:", minimum_bic, "\n")
+best_bic_model
+```
+
+## 3.2 Best-performing model for each model size
+
+```{r best-by-size}
+best_by_size <- all_models %>%
+  group_by(Model_Size) %>%
+  slice_min(order_by = BIC, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  arrange(Model_Size)
+
+kable(best_by_size %>%
+        select(Model_Size, Predictors, BIC, Delta_BIC),
+      digits = 4,
+      caption = "Best BIC Model for Each Model Size") %>%
+  kable_styling(full_width = TRUE)
+```
+
+## 3.3 Identify competing models within Delta BIC less than or equal to 2
+
+```{r competing-models}
+competitive_bic <- all_models %>%
+  filter(Delta_BIC <= 2) %>%
+  arrange(BIC)
+
+kable(competitive_bic %>%
+        select(Model_ID, Model_Size, Predictors, BIC, Delta_BIC),
+      digits = 4,
+      caption = "Competing Models with Delta BIC <= 2") %>%
+  kable_styling(full_width = TRUE)
+```
+
+A difference in BIC of 2 or less indicates that the competing models have relatively similar support according to this criterion. The existence of multiple competitive models suggests that the data may not identify one uniquely superior predictor combination.
+
+## 3.4 Leading candidate models
+
+```{r leading-models}
+leading_models <- all_models %>%
+  arrange(BIC) %>%
+  slice_head(n = 10)
+
+kable(leading_models %>%
+        select(Model_ID, Model_Size, Predictors, BIC, Delta_BIC),
+      digits = 4,
+      caption = "Ten Leading Candidate Models Based on BIC") %>%
+  kable_styling(full_width = TRUE)
+```
+
+## 3.5 Variables that consistently appear among competitive models
+
+```{r variable-frequency}
+competitive_variables <- unlist(
+  lapply(
+    competitive_bic$Model_ID,
+    function(id) subset_list[[id]]
+  )
+)
+
+variable_frequency <- data.frame(
+  Variable = predictors,
+  Frequency = sapply(predictors, function(v) {
+    sum(sapply(
+      competitive_bic$Model_ID,
+      function(id) v %in% subset_list[[id]]
+    ))
+  })
+) %>%
+  mutate(
+    Percentage = 100 * Frequency / nrow(competitive_bic)
+  ) %>%
+  arrange(desc(Frequency))
+
+kable(variable_frequency, digits = 2,
+      caption = "Predictor Frequency Among Models with Delta BIC <= 2") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Interpretation:** Predictors appearing frequently among competitive models may have relatively stable support across the leading specifications. Predictors that appear inconsistently may be involved in model uncertainty or may provide overlapping explanatory information.
+
+# IV. Bayesian Model Averaging
+
+## 4.1 Apply the symmetric Occam's Window criterion
+
+The retained candidate models satisfy:
+
+\[
+\Delta BIC_j \leq 6
+\]
+
+The approximate posterior model weights are calculated as:
+
+\[
+w_j =
+\frac{\exp(-0.5\Delta BIC_j)}
+{\sum_r \exp(-0.5\Delta BIC_r)}
+\]
+
+```{r bma-models}
+bma_models <- all_models %>%
+  filter(Delta_BIC <= 6) %>%
+  arrange(BIC) %>%
+  mutate(
+    Unnormalized_Weight = exp(-0.5 * Delta_BIC),
+    Posterior_Weight = Unnormalized_Weight /
+      sum(Unnormalized_Weight)
+  )
+
+kable(bma_models %>%
+        select(Model_ID, Model_Size, Predictors, BIC,
+               Delta_BIC, Posterior_Weight),
+      digits = 5,
+      caption = "BIC-Based Bayesian Model Averaging: Retained Models") %>%
+  kable_styling(full_width = TRUE)
+```
+
+## 4.2 Posterior inclusion probabilities
+
+The posterior inclusion probability (PIP) of a predictor is the sum of the posterior weights of all retained models that contain that predictor.
+
+```{r pip}
+pip_table <- data.frame(
+  Variable = predictors,
+  PIP = sapply(predictors, function(v) {
+    sum(bma_models$Posterior_Weight[
+      sapply(bma_models$Model_ID, function(id) {
+        v %in% subset_list[[id]]
+      })
+    ])
+  })
+) %>%
+  arrange(desc(PIP))
+
+kable(pip_table, digits = 5,
+      caption = "Posterior Inclusion Probability of Each Predictor") %>%
+  kable_styling(full_width = FALSE)
+```
+
+A larger PIP indicates that a predictor receives greater support across the retained candidate models. A PIP close to 1 indicates that the variable appears in nearly all retained models, while a PIP close to 0 indicates limited support.
+
+## 4.3 Model-averaged regression coefficients
+
+For model averaging, a predictor absent from a candidate model is assigned a coefficient of zero. The model-averaged coefficient is the weighted average across the retained models.
+
+```{r averaged-coefficients}
+retained_fits <- lapply(bma_models$Model_ID, function(id) {
+  lm(make_formula(subset_list[[id]]), data = train_data)
+})
+
+coefficient_names <- c("(Intercept)", predictors)
+
+coefficient_matrix <- matrix(
+  0,
+  nrow = length(retained_fits),
+  ncol = length(coefficient_names),
+  dimnames = list(NULL, coefficient_names)
+)
+
+for (i in seq_along(retained_fits)) {
+  beta <- coef(retained_fits[[i]])
+  coefficient_matrix[i, names(beta)] <- beta
+}
+
+averaged_coefficients <- colSums(
+  coefficient_matrix * bma_models$Posterior_Weight
+)
+
+bma_coefficient_table <- data.frame(
+  Variable = coefficient_names,
+  Model_Averaged_Coefficient = as.numeric(averaged_coefficients)
+)
+
+kable(bma_coefficient_table, digits = 5,
+      caption = "Model-Averaged Regression Coefficients") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 4.4 Model-averaged predictions versus the best BIC model
+
+Predictions are calculated for the training observations by averaging the predictions from the retained candidate models using their posterior model weights.
+
+```{r bma-predictions}
+bma_prediction <- rep(0, nrow(train_data))
+
+for (i in seq_along(retained_fits)) {
+  bma_prediction <- bma_prediction +
+    bma_models$Posterior_Weight[i] *
+    predict(retained_fits[[i]], newdata = train_data)
+}
+
+best_bic_fit <- lm(
+  make_formula(subset_list[[best_bic_model$Model_ID[1]]]),
+  data = train_data
+)
+
+best_bic_prediction <- predict(best_bic_fit, newdata = train_data)
+
+bma_comparison <- data.frame(
+  Method = c("BMA", "Single best BIC model"),
+  RMSE = c(
+    sqrt(mean((train_data$Compressive_Strength - bma_prediction)^2)),
+    sqrt(mean((train_data$Compressive_Strength - best_bic_prediction)^2))
+  ),
+  MAE = c(
+    mean(abs(train_data$Compressive_Strength - bma_prediction)),
+    mean(abs(train_data$Compressive_Strength - best_bic_prediction))
+  )
+)
+
+kable(bma_comparison, digits = 4,
+      caption = "Training-Sample Prediction Comparison") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r bma-prediction-plot}
+prediction_plot_data <- data.frame(
+  Observed = train_data$Compressive_Strength,
+  BMA = bma_prediction,
+  Best_BIC = best_bic_prediction
+)
+
+ggplot(prediction_plot_data, aes(x = Observed, y = BMA)) +
+  geom_point(alpha = 0.55) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  labs(
+    title = "Observed vs. BMA Predicted Compressive Strength",
+    x = "Observed Compressive Strength (MPa)",
+    y = "BMA Predicted Compressive Strength (MPa)"
+  ) +
+  theme_minimal()
+```
+
+**Interpretation:** Bayesian Model Averaging accounts for uncertainty by combining predictions and coefficients across multiple plausible models rather than relying exclusively on one selected model. The posterior weights give greater influence to models with stronger BIC support. The training-sample prediction comparison is descriptive; the cross-validation analysis in Section V provides a more appropriate comparison of predictive performance.
+
+# V. Cross-Validation and Predictive Model Comparison
+
+## 5.1 Perform Leave-One-Out Cross-Validation
+
+LOOCV is performed on the training sample only. For ordinary linear regression, the leave-one-out residual can be calculated using the residual and leverage value:
+
+\[
+e_{i,LOO} = \frac{e_i}{1-h_{ii}}
+\]
+
+The LOOCV prediction error is:
+
+\[
+PRESS/n = \frac{1}{n}\sum_{i=1}^{n}
+\left(\frac{e_i}{1-h_{ii}}\right)^2
+\]
+
+```{r loocv}
+# Compare the five best BIC models and the full model.
+cv_model_ids <- unique(c(
+  head(all_models %>% arrange(BIC) %>% pull(Model_ID), 5),
+  which(vapply(subset_list, function(x) length(x) == 8, logical(1)))
+))
+
+loocv_results <- lapply(cv_model_ids, function(id) {
+  fit <- lm(make_formula(subset_list[[id]]), data = train_data)
+
+  loo_residuals <- residuals(fit) / (1 - hatvalues(fit))
+  press <- sum(loo_residuals^2)
+  press_n <- press / nrow(train_data)
+
+  p <- length(coef(fit))
+  gcv <- (deviance(fit) / nrow(train_data)) /
+    (1 - p / nrow(train_data))^2
+
+  data.frame(
+    Model_ID = id,
+    Model_Size = length(subset_list[[id]]),
+    Predictors = if (length(subset_list[[id]]) == 0) {
+      "(Intercept only)"
+    } else {
+      paste(subset_list[[id]], collapse = ", ")
+    },
+    PRESS = press,
+    LOOCV_PRESS_n = press_n,
+    LOOCV_RMSE = sqrt(press_n),
+    GCV = gcv
+  )
+})
+
+loocv_table <- bind_rows(loocv_results) %>%
+  arrange(LOOCV_PRESS_n)
+
+kable(loocv_table, digits = 4,
+      caption = "LOOCV and GCV Results for Leading Models") %>%
+  kable_styling(full_width = TRUE)
+```
+
+## 5.2 Identify the model with the most favorable predictive performance
+
+```{r best-cv-model}
+best_cv_model <- loocv_table %>%
+  slice_min(order_by = LOOCV_PRESS_n, n = 1)
+
+best_cv_model
+```
+
+The model with the smallest LOOCV PRESS/n has the lowest estimated average squared prediction error among the models compared. The LOOCV RMSE is the square root of PRESS/n and is expressed in MPa.
+
+## 5.3 Compare BIC and cross-validation results
+
+```{r bic-cv-comparison}
+bic_cv_comparison <- loocv_table %>%
+  left_join(
+    all_models %>% select(Model_ID, BIC, Delta_BIC),
+    by = "Model_ID"
+  ) %>%
+  arrange(LOOCV_PRESS_n)
+
+kable(bic_cv_comparison, digits = 4,
+      caption = "Comparison of BIC and LOOCV Performance") %>%
+  kable_styling(full_width = TRUE)
+```
+
+**Interpretation:** BIC evaluates the trade-off between model fit and complexity, while LOOCV estimates how accurately a model predicts observations omitted from its fitting process. A model with the lowest BIC does not necessarily have the lowest cross-validation error because the two criteria measure different objectives. BIC emphasizes model selection and complexity, whereas LOOCV emphasizes predictive performance.
+
+Cross-validation was conducted using only the training sample. The reserved validation sample was not used.
+
+# VI. Sample-Splitting Model Validation and Overall Conclusions
+
+## 6.1 Finalize and lock the selected model
+
+The selected model is the model with the lowest BIC among the 256 candidate models fitted to the training sample. Its predictor specification is fixed before the validation sample is examined.
+
+```{r lock-model}
+selected_model_id <- best_bic_model$Model_ID[1]
+selected_predictors <- subset_list[[selected_model_id]]
+selected_formula <- make_formula(selected_predictors)
+
+cat("Selected Model ID:", selected_model_id, "\n")
+cat("Selected predictors:\n")
+if (length(selected_predictors) == 0) {
+  cat("(Intercept only)\n")
+} else {
+  print(selected_predictors)
+}
+
+cat("\nSelected formula:\n")
+print(selected_formula)
+```
+
+**Model lock:** The formula printed above is the final selected specification. It must not be changed based on the validation results.
+
+## 6.2 Refit the fixed model specification using the validation sample
+
+The same selected predictor specification is fitted to the validation sample. This is a separate confirmatory regression analysis.
+
+```{r validation-model}
+validation_model <- lm(selected_formula, data = validation_data)
+
+summary(validation_model)
+```
+
+## 6.3 Validation regression coefficients, standard errors, and confidence intervals
+
+```{r validation-coefficients}
+validation_summary <- summary(validation_model)
+validation_coef <- as.data.frame(coef(validation_summary))
+validation_coef$Variable <- rownames(validation_coef)
+rownames(validation_coef) <- NULL
+
+validation_ci <- as.data.frame(
+  confint(validation_model, level = 0.95)
+)
+validation_ci$Variable <- rownames(validation_ci)
+rownames(validation_ci) <- NULL
+names(validation_ci)[1:2] <- c("CI_Lower_95", "CI_Upper_95")
+
+validation_results <- validation_coef %>%
+  select(Variable, Estimate, `Std. Error`, `t value`, `Pr(>|t|)`) %>%
+  left_join(validation_ci, by = "Variable")
+
+kable(validation_results, digits = 5,
+      caption = "Validation-Sample Coefficients, Standard Errors, Tests, and 95% Confidence Intervals") %>%
+  kable_styling(full_width = TRUE)
+```
+
+The coefficient hypothesis tests use the usual individual t-tests:
+
+\[
+H_0:\beta_j=0
+\qquad \text{versus} \qquad
+H_A:\beta_j\ne 0
+\]
+
+A small p-value provides evidence against the null hypothesis for the corresponding coefficient in the validation-sample regression. The confidence interval provides a range of plausible values for that coefficient.
+
+## 6.4 Validation model fit
+
+```{r validation-fit}
+validation_fit <- data.frame(
+  Statistic = c(
+    "Number of validation observations",
+    "R-squared",
+    "Adjusted R-squared",
+    "Residual standard error",
+    "Overall F-statistic",
+    "Overall model p-value"
+  ),
+  Value = c(
+    nrow(validation_data),
+    validation_summary$r.squared,
+    validation_summary$adj.r.squared,
+    validation_summary$sigma,
+    unname(validation_summary$fstatistic[1]),
+    pf(
+      validation_summary$fstatistic[1],
+      validation_summary$fstatistic[2],
+      validation_summary$fstatistic[3],
+      lower.tail = FALSE
+    )
+  )
+)
+
+kable(validation_fit, digits = 5,
+      caption = "Selected Model Fit on the Validation Sample") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 6.5 Distinguish cross-validation from sample-splitting validation
+
+Cross-validation estimates predictive performance by repeatedly fitting a model on part of the training data and evaluating its predictions on omitted observations. In this assessment, LOOCV was performed only within the training sample.
+
+Sample-splitting validation has a different purpose. It separates exploratory model selection from confirmatory inference. The training sample is used to select and lock the model, while the validation sample is used afterward to estimate the fixed specification and assess its coefficients and uncertainty. Keeping the validation sample out of model selection helps protect confirmatory inference from selection bias.
+
+## 6.6 Overall model recommendation
+
+The final recommendation is based on the combined evidence from:
+
+1. Model fit and adjusted \(R^2\).
+2. Model complexity as assessed by AIC, AICc, BIC, and Mallows' \(C_p\).
+3. The presence of competing models with similar BIC values.
+4. Posterior inclusion probabilities and model-averaged estimates.
+5. LOOCV prediction error and GCV.
+6. Coefficient estimates, confidence intervals, and hypothesis tests in the validation sample.
+
+```{r final-summary}
+final_summary <- data.frame(
+  Item = c(
+    "Selected model (lowest training BIC)",
+    "Number of selected predictors",
+    "Training BIC",
+    "Training adjusted R-squared",
+    "Best LOOCV model ID among compared models",
+    "Lowest LOOCV PRESS/n",
+    "Lowest LOOCV RMSE",
+    "Number of BMA models retained",
+    "Number of models with Delta BIC <= 2"
+  ),
+  Result = c(
+    if (length(selected_predictors) == 0) {
+      "(Intercept only)"
+    } else {
+      paste(selected_predictors, collapse = ", ")
+    },
+    length(selected_predictors),
+    round(best_bic_model$BIC[1], 4),
+    round(summary(best_bic_fit)$adj.r.squared, 4),
+    best_cv_model$Model_ID[1],
+    round(best_cv_model$LOOCV_PRESS_n[1], 4),
+    round(best_cv_model$LOOCV_RMSE[1], 4),
+    nrow(bma_models),
+    nrow(competitive_bic)
+  )
+)
+
+kable(final_summary, caption = "Overall Analysis Summary") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Final conclusion:** The lowest-BIC model is selected as the final regression specification because it provides the preferred balance of fit and complexity according to BIC among the candidate models. However, the analysis also considers competing models, BMA results, and cross-validation because no single criterion captures every aspect of model quality. The validation-sample regression provides a separate assessment of the locked specification. The final recommendation should be interpreted using the actual numerical results generated when this R Markdown document is knitted.
+
+
+**End of Formative Assessment 7**
