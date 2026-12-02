@@ -1,0 +1,956 @@
+---
+title: "FA8"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 8, fig.height = 5
+)
+
+required_packages <- c(
+  "readxl", "dplyr", "ggplot2", "knitr", "kableExtra",
+  "car", "lmtest", "sandwich", "corrplot", "GGally"
+)
+
+missing_packages <- required_packages[
+  !required_packages %in% rownames(installed.packages())
+]
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages, repos = "https://cloud.r-project.org")
+}
+
+invisible(lapply(required_packages, library, character.only = TRUE))
+set.seed(1208)
+```
+
+# Important: FA7 Model Specification
+
+FA8 requires the exact regression model selected in Formative Assessment 7. Do **not** run a new all-subsets selection or Bayesian Model Averaging procedure for this assessment.
+
+Before knitting this document, enter the predictors from the final selected FA7 model in the vector below. Use the exact R variable names shown in the dataset. For example, if your FA7 model selected Cement, Water, and Age, enter:
+
+```r
+fa7_selected_predictors <- c("Cement", "Water", "Age")
+```
+
+The example above is only an illustration. Replace it with your actual FA7-selected predictors. If your FA7 model was intercept-only, use `character(0)`.
+
+```{r fa7-model-setting}
+# IMPORTANT: Replace this vector with the EXACT predictors selected in FA7.
+# Do not leave the example values unless they match your FA7 result.
+fa7_selected_predictors <- c("Cement", "Water", "Age")
+
+# Available predictor names:
+all_predictors <- c(
+  "Cement", "Blast_Furnace_Slag", "Fly_Ash", "Water",
+  "Superplasticizer", "Coarse_Aggregate", "Fine_Aggregate", "Age"
+)
+
+if (length(fa7_selected_predictors) == 1 &&
+    fa7_selected_predictors[1] == "REPLACE_WITH_FA7_PREDICTOR_1") {
+  stop("Enter the exact predictors selected in FA7 in fa7_selected_predictors.")
+}
+
+if (!all(fa7_selected_predictors %in% all_predictors)) {
+  stop("One or more FA7 predictor names are invalid. Check spelling and capitalization.")
+}
+
+response_name <- "Compressive_Strength"
+
+make_formula <- function(vars) {
+  if (length(vars) == 0) {
+    as.formula("Compressive_Strength ~ 1")
+  } else {
+    reformulate(vars, response = response_name)
+  }
+}
+
+fa7_formula <- make_formula(fa7_selected_predictors)
+```
+
+# Introduction
+
+This assessment continues the analysis of the Concrete Compressive Strength Dataset used in FA7. The purpose is to evaluate the adequacy of the previously selected linear regression model by examining unusual and influential observations, residual assumptions, nonlinearity, and multicollinearity.
+
+The original FA7 model specification is retained. For diagnostic purposes, it is refitted using the complete dataset. No new all-subsets model selection or Bayesian Model Averaging is conducted.
+
+# I. Model Specification and Preliminary Assessment
+
+## 1.1 Dataset and variable identification
+
+The prescribed dataset is the Concrete Compressive Strength Dataset from the UCI Machine Learning Repository:
+
+https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength
+
+The response variable is Concrete Compressive Strength (MPa). The eight explanatory variables are Cement, Blast Furnace Slag, Fly Ash, Water, Superplasticizer, Coarse Aggregate, Fine Aggregate, and Age.
+
+```{r download-data}
+data_url <- "https://archive.ics.uci.edu/static/public/165/concrete+compressive+strength.zip"
+zip_file <- tempfile(fileext = ".zip")
+data_folder <- tempfile()
+dir.create(data_folder)
+
+download.file(data_url, zip_file, mode = "wb", quiet = TRUE)
+unzip(zip_file, exdir = data_folder)
+
+excel_file <- list.files(
+  data_folder, pattern = "\\.xls[x]?$",
+  recursive = TRUE, full.names = TRUE, ignore.case = TRUE
+)
+
+if (length(excel_file) == 0) {
+  stop("The Excel dataset was not found in the downloaded UCI archive.")
+}
+
+concrete <- as.data.frame(readxl::read_excel(excel_file[1]))
+names(concrete) <- c(
+  "Cement", "Blast_Furnace_Slag", "Fly_Ash", "Water",
+  "Superplasticizer", "Coarse_Aggregate", "Fine_Aggregate",
+  "Age", "Compressive_Strength"
+)
+
+concrete <- concrete %>%
+  mutate(across(everything(), as.numeric)) %>%
+  na.omit()
+
+cat("Number of observations:", nrow(concrete), "\n")
+cat("Number of variables:", ncol(concrete), "\n")
+summary(concrete)
+```
+
+## 1.2 Identify the FA7-selected model
+
+```{r selected-model-identification}
+cat("FA7-selected regression formula:\n")
+print(fa7_formula)
+
+cat("\nSelected explanatory variables:\n")
+if (length(fa7_selected_predictors) == 0) {
+  cat("Intercept only\n")
+} else {
+  print(fa7_selected_predictors)
+}
+```
+
+## 1.3 Re-estimate the selected model using the complete dataset
+
+```{r fit-original-model}
+original_model <- lm(fa7_formula, data = concrete)
+original_summary <- summary(original_model)
+
+original_summary
+```
+
+## 1.4 Regression coefficients and model statistics
+
+```{r original-coefficients}
+coef_table <- as.data.frame(coef(original_summary))
+coef_table$Variable <- rownames(coef_table)
+rownames(coef_table) <- NULL
+
+coef_table <- coef_table %>%
+  select(Variable, Estimate, `Std. Error`, `t value`, `Pr(>|t|)`)
+
+knitr::kable(coef_table, digits = 5,
+             caption = "FA7 Model: Regression Coefficients and Standard Errors") %>%
+  kableExtra::kable_styling(full_width = TRUE)
+
+model_statistics <- data.frame(
+  Statistic = c(
+    "Observations", "R-squared", "Adjusted R-squared",
+    "Residual standard error", "F-statistic", "Overall model p-value"
+  ),
+  Value = c(
+    nobs(original_model),
+    original_summary$r.squared,
+    original_summary$adj.r.squared,
+    original_summary$sigma,
+    if (is.null(original_summary$fstatistic)) NA else
+      unname(original_summary$fstatistic[1]),
+    if (is.null(original_summary$fstatistic)) NA else
+      pf(
+        original_summary$fstatistic[1],
+        original_summary$fstatistic[2],
+        original_summary$fstatistic[3],
+        lower.tail = FALSE
+      )
+  )
+)
+
+knitr::kable(model_statistics, digits = 5,
+             caption = "Preliminary Model Statistics") %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+The estimated regression equation is obtained by substituting the coefficient estimates into the fitted model. The intercept represents the predicted compressive strength when all included predictors equal zero. Each slope coefficient represents the estimated change in compressive strength for a one-unit increase in that predictor, holding the other included predictors constant.
+
+Regression diagnostics are necessary because a model may have a reasonable \(R^2\) while still exhibiting influential observations, non-normal errors, nonconstant error variance, nonlinearity, or multicollinearity. These issues can affect coefficient interpretation, standard errors, hypothesis tests, confidence intervals, and predictions.
+
+# II. Unusual and Influential Observations
+
+The following diagnostics are calculated from the original FA7 model fitted to the complete dataset.
+
+## 2.1 Diagnostic measures and size-adjusted thresholds
+
+Let \(n\) denote the number of observations and \(p\) the number of estimated coefficients, including the intercept.
+
+The commonly used screening thresholds are:
+
+- Leverage: \(h_{ii} > 2p/n\) (also inspect the more conservative \(3p/n\)).
+- Absolute studentized residual: \(|r_i| > 3\) as a screening rule.
+- Cook's Distance: \(D_i > 4/n\).
+- DFFITS: \(|DFFITS_i| > 2\sqrt{p/n}\).
+- DFBETAS: \(|DFBETAS_{ij}| > 2/\sqrt{n}\).
+- COVRATIO: values outside \(1 \pm 3p/n\).
+
+These are screening guidelines, not automatic deletion rules. The Bonferroni-adjusted outlier test is also reported.
+
+```{r influence-measures}
+n <- nobs(original_model)
+p <- length(coef(original_model))
+
+h <- hatvalues(original_model)
+stud_resid <- rstudent(original_model)
+cook <- cooks.distance(original_model)
+dff <- dffits(original_model)
+dfb <- dfbetas(original_model)
+covr <- covratio(original_model)
+
+thresholds <- data.frame(
+  Measure = c(
+    "Leverage", "Absolute studentized residual", "Cook's Distance",
+    "Absolute DFFITS", "Absolute DFBETAS", "COVRATIO lower",
+    "COVRATIO upper"
+  ),
+  Threshold = c(
+    2 * p / n, 3, 4 / n, 2 * sqrt(p / n),
+    2 / sqrt(n), 1 - 3 * p / n, 1 + 3 * p / n
+  )
+)
+
+knitr::kable(thresholds, digits = 5,
+             caption = "Diagnostic Screening Thresholds") %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+## 2.2 Bonferroni-adjusted outlier test
+
+```{r bonferroni-outlier}
+# This test evaluates unusual studentized residuals and can be applied even
+# when the selected model contains no explanatory variables.
+bonferroni_test <- car::outlierTest(original_model, cutoff = 0.05)
+print(bonferroni_test)
+```
+
+The Bonferroni-adjusted test identifies observations with unusually large studentized residuals while adjusting for multiple testing. A statistically significant result indicates a potential response outlier, but the observation should still be investigated before any decision is made.
+
+## 2.3 Identify flagged observations
+
+```{r flagged-observations}
+flag_leverage <- h > 2 * p / n
+flag_studentized <- abs(stud_resid) > 3
+flag_cook <- cook > 4 / n
+flag_dffits <- abs(dff) > 2 * sqrt(p / n)
+flag_dfbeta <- if (ncol(as.matrix(dfb)) > 0) {
+  apply(abs(as.matrix(dfb)) > 2 / sqrt(n), 1, any)
+} else {
+  rep(FALSE, n)
+}
+flag_covratio <- covr < (1 - 3 * p / n) |
+  covr > (1 + 3 * p / n)
+
+diagnostic_table <- data.frame(
+  Observation = seq_len(n),
+  Fitted = fitted(original_model),
+  Residual = residuals(original_model),
+  Studentized_Residual = stud_resid,
+  Leverage = h,
+  Cooks_Distance = cook,
+  DFFITS = dff,
+  COVRATIO = covr,
+  High_Leverage = flag_leverage,
+  Response_Outlier_Screen = flag_studentized,
+  Cook_Flag = flag_cook,
+  DFFITS_Flag = flag_dffits,
+  DFBETAS_Flag = flag_dfbeta,
+  COVRATIO_Flag = flag_covratio
+)
+
+diagnostic_table$Any_Flag <- apply(
+  diagnostic_table[, c(
+    "High_Leverage", "Response_Outlier_Screen", "Cook_Flag",
+    "DFFITS_Flag", "DFBETAS_Flag", "COVRATIO_Flag"
+  )],
+  1, any
+)
+
+flagged_observations <- diagnostic_table %>%
+  filter(Any_Flag) %>%
+  arrange(desc(Cooks_Distance))
+
+cat("Number of observations flagged by at least one screening rule:",
+    nrow(flagged_observations), "\n")
+
+knitr::kable(head(flagged_observations, 30), digits = 4,
+             caption = "First 30 Flagged Observations (if any)") %>%
+  kableExtra::kable_styling(full_width = TRUE)
+```
+
+## 2.4 Diagnostic plots
+
+```{r leverage-plot}
+plot(
+  h, type = "h",
+  main = "Hat Values (Leverage)",
+  xlab = "Observation", ylab = "Hat value"
+)
+abline(h = 2 * p / n, lty = 2)
+abline(h = 3 * p / n, lty = 3)
+legend("topright", legend = c("2p/n", "3p/n"),
+       lty = c(2, 3), bty = "n")
+```
+
+```{r studentized-residual-plot}
+plot(
+  stud_resid, type = "h",
+  main = "Externally Studentized Residuals",
+  xlab = "Observation", ylab = "Studentized residual"
+)
+abline(h = c(-3, 3), lty = 2)
+```
+
+```{r cooks-distance-plot}
+plot(
+  cook, type = "h",
+  main = "Cook's Distance",
+  xlab = "Observation", ylab = "Cook's Distance"
+)
+abline(h = 4 / n, lty = 2)
+```
+
+```{r dffits-plot}
+plot(
+  dff, type = "h",
+  main = "DFFITS",
+  xlab = "Observation", ylab = "DFFITS"
+)
+abline(h = c(-1, 1) * 2 * sqrt(p / n), lty = 2)
+```
+
+```{r dfbetas-plot}
+if (ncol(as.matrix(dfb)) > 0) {
+  matplot(
+    as.matrix(dfb), type = "h", lty = 1,
+    main = "DFBETAS by Coefficient",
+    xlab = "Observation", ylab = "DFBETAS"
+  )
+  abline(h = c(-1, 1) * 2 / sqrt(n), lty = 2)
+  legend("topright", legend = colnames(as.matrix(dfb)),
+         col = seq_len(ncol(as.matrix(dfb))), lty = 1,
+         cex = 0.7, bty = "n")
+}
+```
+
+```{r covratio-plot}
+plot(
+  covr, type = "h",
+  main = "COVRATIO",
+  xlab = "Observation", ylab = "COVRATIO"
+)
+abline(h = c(1 - 3 * p / n, 1 + 3 * p / n), lty = 2)
+```
+
+```{r influence-plot}
+car::influencePlot(
+  original_model,
+  id.method = "noteworthy",
+  main = "Influence Plot",
+  sub = "Bubble size is proportional to Cook's Distance"
+)
+```
+
+## 2.5 Distinguish response outliers from high-leverage observations
+
+A response outlier has an unusually large residual relative to the fitted model. A high-leverage observation has an unusual combination of explanatory-variable values. An observation may be high leverage without having a large residual, and it may have a large residual without high leverage. Influence measures such as Cook's Distance and DFFITS combine aspects of residual size and leverage to assess the effect of an observation on the fitted model.
+
+## 2.6 Compare coefficients and model statistics before and after investigating flagged cases
+
+The following is a sensitivity analysis only. It temporarily refits the same model after excluding observations flagged by at least one screening rule. It does **not** assume that those observations should be deleted. The original full-data model remains the primary model unless a documented data error or defensible substantive reason supports exclusion.
+
+```{r sensitivity-analysis}
+if (any(diagnostic_table$Any_Flag)) {
+  sensitivity_data <- concrete[!diagnostic_table$Any_Flag, , drop = FALSE]
+  sensitivity_model <- lm(fa7_formula, data = sensitivity_data)
+
+  compare_fit <- data.frame(
+    Model = c("Original complete-data model",
+              "Sensitivity model excluding flagged observations"),
+    N = c(nobs(original_model), nobs(sensitivity_model)),
+    R_squared = c(
+      summary(original_model)$r.squared,
+      summary(sensitivity_model)$r.squared
+    ),
+    Adjusted_R_squared = c(
+      summary(original_model)$adj.r.squared,
+      summary(sensitivity_model)$adj.r.squared
+    ),
+    Residual_SE = c(
+      summary(original_model)$sigma,
+      summary(sensitivity_model)$sigma
+    )
+  )
+
+  print(knitr::kable(compare_fit, digits = 5,
+                     caption = "Sensitivity Analysis: Model Statistics"))
+
+  coefficient_comparison <- data.frame(
+    Variable = names(coef(original_model)),
+    Original_Estimate = coef(original_model),
+    Sensitivity_Estimate = coef(sensitivity_model)[names(coef(original_model))]
+  ) %>%
+    mutate(Change = Sensitivity_Estimate - Original_Estimate)
+
+  print(knitr::kable(coefficient_comparison, digits = 5,
+                     caption = "Sensitivity Analysis: Coefficient Comparison"))
+} else {
+  cat("No observations exceeded the selected screening thresholds. ",
+      "No flagged-case deletion sensitivity model was required.\n")
+}
+```
+
+**Interpretation:** A substantial change in coefficients or model statistics in the sensitivity analysis suggests that flagged cases may affect the fitted model. Nevertheless, observations should not be removed solely because they exceed diagnostic cutoffs. Check the source data, measurement context, and whether the observation represents a legitimate extreme case.
+
+# III. Diagnosing Non-Normality and Nonconstant Error Variance
+
+## A. Non-Normality of Errors
+
+### 3.1 Q-Q plot of studentized residuals
+
+```{r qq-plot}
+qqnorm(
+  stud_resid,
+  main = "Normal Q-Q Plot of Studentized Residuals"
+)
+qqline(stud_resid, col = "red", lwd = 2)
+```
+
+### 3.2 Histogram and kernel density
+
+```{r residual-distribution}
+residual_data <- data.frame(Studentized_Residual = stud_resid)
+
+ggplot(residual_data, aes(x = Studentized_Residual)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 30, color = "black", fill = "grey80") +
+  geom_density(linewidth = 1) +
+  labs(
+    title = "Distribution of Studentized Residuals",
+    x = "Studentized residual",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+### 3.3 Interpretation of residual normality
+
+Assess whether the Q-Q plot follows the reference line, especially in the tails. Systematic curvature may indicate skewness or departures from normality, while extreme tail deviations may suggest heavy tails or outliers. The histogram and density curve provide additional information about skewness, multiple peaks, and unusual distributional shapes.
+
+Moderate non-normality does not automatically invalidate least-squares coefficient estimates. However, substantial departures from normality can affect the accuracy of conventional small-sample t-tests and confidence intervals. The sample size and other model assumptions should also be considered.
+
+## B. Nonconstant Error Variance (Heteroscedasticity)
+
+### 3.4 Residuals versus fitted values
+
+```{r residuals-fitted}
+plot(
+  fitted(original_model), residuals(original_model),
+  xlab = "Fitted values", ylab = "Residuals",
+  main = "Residuals versus Fitted Values"
+)
+abline(h = 0, lty = 2, col = "red")
+lines(
+  lowess(fitted(original_model), residuals(original_model)),
+  col = "blue", lwd = 2
+)
+```
+
+### 3.5 Spread-level plot
+
+```{r spread-level}
+spread_value <- sqrt(abs(stud_resid))
+
+plot(
+  fitted(original_model), spread_value,
+  xlab = "Fitted values",
+  ylab = "Square Root of Absolute Studentized Residual",
+  main = "Spread-Level Plot"
+)
+lines(
+  lowess(fitted(original_model), spread_value),
+  col = "blue", lwd = 2
+)
+```
+
+### 3.6 Breusch-Pagan test
+
+```{r bp-test}
+if (length(fa7_selected_predictors) > 0) {
+  bp_result <- lmtest::bptest(original_model)
+  print(bp_result)
+} else {
+  cat("The intercept-only model does not provide a useful predictor-based ",
+      "heteroscedasticity test.\n")
+}
+```
+
+The residual-versus-fitted plot should show a roughly random band with approximately constant vertical spread. A funnel or systematic change in spread may indicate heteroscedasticity. The spread-level plot provides another view of how residual magnitude changes across fitted values.
+
+The Breusch-Pagan test evaluates whether residual variance is related to the explanatory variables. A small p-value provides evidence against constant error variance. Visual and statistical evidence should be considered together.
+
+Heteroscedasticity does not necessarily make OLS coefficient estimates biased when the conditional mean is correctly specified and the exogeneity assumptions hold. However, OLS is generally no longer efficient, and conventional standard errors may be inaccurate.
+
+## C. Possible Corrective Approaches
+
+### 3.7 HC3 heteroscedasticity-consistent standard errors
+
+HC3 standard errors provide a robust alternative to conventional OLS standard errors when heteroscedasticity or influential leverage values are a concern. The coefficient estimates remain the same; the estimated covariance matrix and resulting standard errors, tests, and confidence intervals change.
+
+```{r hc3-results}
+hc3_test <- lmtest::coeftest(
+  original_model,
+  vcov. = sandwich::vcovHC(original_model, type = "HC3")
+)
+
+# Build HC3 confidence intervals directly from the robust standard errors.
+# This avoids relying on a coefci() method that may not be exported by lmtest.
+hc3_critical <- qt(0.975, df = df.residual(original_model))
+hc3_ci <- cbind(
+  Estimate = stats::coef(original_model) - hc3_critical * hc3_test[, 2],
+  Upper = stats::coef(original_model) + hc3_critical * hc3_test[, 2]
+)
+
+hc3_table <- data.frame(
+  Variable = rownames(hc3_test),
+  Estimate = hc3_test[, 1],
+  HC3_Std_Error = hc3_test[, 2],
+  t_value = hc3_test[, 3],
+  p_value = hc3_test[, 4],
+  CI_Lower = hc3_ci[, 1],
+  CI_Upper = hc3_ci[, 2]
+)
+
+knitr::kable(hc3_table, digits = 5,
+             caption = "Original Model with HC3 Robust Inference") %>%
+  kableExtra::kable_styling(full_width = TRUE)
+```
+
+### 3.8 Optional response transformation
+
+The response variable is positive in this dataset, so a logarithmic response model can be explored as a sensitivity analysis. It is a different model specification and its coefficients are interpreted on the log-response scale. Compare its residual diagnostics and fit carefully; do not assume a transformation is beneficial merely because it is available.
+
+```{r log-response-model}
+log_formula <- if (length(fa7_selected_predictors) == 0) {
+  as.formula("log(Compressive_Strength) ~ 1")
+} else {
+  reformulate(
+    fa7_selected_predictors,
+    response = "log(Compressive_Strength)"
+  )
+}
+
+log_model <- lm(log_formula, data = concrete)
+
+summary(log_model)
+
+log_studentized <- rstudent(log_model)
+
+par(mfrow = c(1, 2))
+plot(
+  fitted(log_model), residuals(log_model),
+  main = "Log Model: Residuals vs Fitted",
+  xlab = "Fitted log strength", ylab = "Residuals"
+)
+abline(h = 0, lty = 2, col = "red")
+
+qqnorm(log_studentized, main = "Log Model: Studentized Residual Q-Q")
+qqline(log_studentized, col = "red")
+par(mfrow = c(1, 1))
+```
+
+The HC3 approach preserves the original FA7 coefficient estimates and changes inference to use a heteroscedasticity-consistent covariance estimate. The log-response model changes the response scale and should only be preferred if the diagnostic evidence and substantive interpretation support it.
+
+# IV. Diagnosing Nonlinearity
+
+## 4.1 Component-Plus-Residual (CR) plots
+
+CR plots help assess whether the partial relationship between each included explanatory variable and the response is adequately represented by a straight line, conditional on the other predictors in the model. LOWESS smoothers help reveal departures from linearity.
+
+```{r cr-plots, fig.width=10, fig.height=8}
+if (length(fa7_selected_predictors) > 0) {
+  car::crPlots(original_model, smooth = TRUE, ask = FALSE)
+} else {
+  cat("CR plots require at least one explanatory variable in the selected model.\n")
+}
+```
+
+## 4.2 Interpret possible nonlinear patterns
+
+A smooth curve that follows the linear component suggests that the linear functional form may be adequate. A systematic curved pattern may indicate a nonlinear relationship. A monotone curve changes in one general direction, while a nonmonotone curve may rise and fall across the predictor range.
+
+Apparent nonlinearity can also arise from relationships among explanatory variables. This is sometimes described as a leakage effect: the partial residual plot may reflect the influence of correlated predictors and does not always reveal the underlying functional form in isolation.
+
+## 4.3 CERES plots
+
+CERES plots can provide an alternative assessment of component relationships while accounting for the relationships among explanatory variables. Their availability and interpretation depend on the fitted model and the included terms.
+
+```{r ceres-plots, fig.width=10, fig.height=8}
+if (length(fa7_selected_predictors) > 0) {
+  tryCatch(
+    car::ceresPlots(original_model, ask = FALSE),
+    error = function(e) {
+      cat("CERES plots could not be generated for this model: ",
+          conditionMessage(e), "\n")
+    }
+  )
+} else {
+  cat("CERES plots require at least one explanatory variable.\n")
+}
+```
+
+## 4.4 Investigate a quadratic modification
+
+The following is an exploratory diagnostic comparison. It adds squared terms for the predictors included in the FA7 model. This is not a new variable-selection procedure. It is a targeted check for possible curvature. Review the CR/CERES plots and the statistical comparison before deciding whether any quadratic term is substantively justified.
+
+```{r quadratic-model}
+if (length(fa7_selected_predictors) > 0) {
+  quadratic_terms <- paste0("I(", fa7_selected_predictors, "^2)")
+  quadratic_formula <- as.formula(
+    paste(
+      "Compressive_Strength ~",
+      paste(c(fa7_selected_predictors, quadratic_terms), collapse = " + ")
+    )
+  )
+
+  quadratic_model <- lm(quadratic_formula, data = concrete)
+
+  cat("Original model:\n")
+  print(formula(original_model))
+
+  cat("\nQuadratic model:\n")
+  print(formula(quadratic_model))
+
+  print(anova(original_model, quadratic_model))
+
+  model_comparison <- data.frame(
+    Model = c("Original FA7 model", "Quadratic extension"),
+    AIC = c(AIC(original_model), AIC(quadratic_model)),
+    Adjusted_R_squared = c(
+      summary(original_model)$adj.r.squared,
+      summary(quadratic_model)$adj.r.squared
+    ),
+    Residual_SE = c(
+      summary(original_model)$sigma,
+      summary(quadratic_model)$sigma
+    )
+  )
+
+  knitr::kable(model_comparison, digits = 5,
+               caption = "Original and Quadratic Model Comparison") %>%
+    kableExtra::kable_styling(full_width = FALSE)
+
+  par(mfrow = c(1, 2))
+  plot(
+    fitted(quadratic_model), residuals(quadratic_model),
+    main = "Quadratic Model: Residuals vs Fitted",
+    xlab = "Fitted values", ylab = "Residuals"
+  )
+  abline(h = 0, lty = 2, col = "red")
+  qqnorm(rstudent(quadratic_model),
+         main = "Quadratic Model: Studentized Residual Q-Q")
+  qqline(rstudent(quadratic_model), col = "red")
+  par(mfrow = c(1, 1))
+} else {
+  cat("A quadratic extension is not applicable to an intercept-only FA7 model.\n")
+}
+```
+
+**Interpretation:** The nested-model ANOVA tests whether the added quadratic terms jointly improve the fit relative to the original model. A lower AIC and improved residual patterns may support the extension, but statistical evidence, plots, model complexity, and subject-matter justification should be considered together. Do not automatically retain every quadratic term.
+
+# V. Collinearity Analysis and Principal Component Analysis
+
+## A. Collinearity Detection
+
+The assessment asks for collinearity analysis among the eight explanatory variables, not only the variables included in the FA7-selected model.
+
+## 5.1 Correlation matrix
+
+```{r correlation-matrix}
+x_data <- concrete[, all_predictors]
+
+cor_matrix <- cor(x_data, use = "complete.obs")
+
+knitr::kable(round(cor_matrix, 3),
+             caption = "Correlation Matrix of the Eight Explanatory Variables") %>%
+  kableExtra::kable_styling(full_width = TRUE)
+```
+
+## 5.2 Correlation visualization
+
+```{r correlation-plot}
+corrplot::corrplot(
+  cor_matrix,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  number.cex = 0.65,
+  title = "Correlation Matrix of Concrete Predictors",
+  mar = c(0, 0, 2, 0)
+)
+```
+
+## 5.3 Pairwise relationships
+
+```{r pairwise-plot, fig.width=11, fig.height=11}
+GGally::ggpairs(
+  x_data,
+  progress = FALSE,
+  title = "Pairwise Relationships Among Explanatory Variables"
+)
+```
+
+Large absolute correlations may indicate pairwise linear association, but multicollinearity can also involve combinations of multiple predictors. The correlation matrix alone is not sufficient to diagnose all forms of collinearity.
+
+## 5.4 Variance Inflation Factor (VIF) and square-root VIF
+
+VIF is calculated from the fitted FA7 model. Therefore, it applies to predictors included in that selected model. If the selected model contains fewer than two explanatory variables, VIF is not defined or is not informative.
+
+```{r vif-analysis}
+if (length(fa7_selected_predictors) >= 2) {
+  vif_values <- car::vif(original_model)
+
+  if (is.matrix(vif_values)) {
+    # For models with multi-degree-of-freedom terms, car returns GVIF.
+    vif_table <- data.frame(
+      Variable = rownames(vif_values),
+      GVIF = vif_values[, "GVIF"],
+      Df = vif_values[, "Df"],
+      Adjusted_GVIF = vif_values[, "GVIF"]^(1 / (2 * vif_values[, "Df"]))
+    )
+    vif_table$Sqrt_VIF_or_Adjusted_GVIF <- vif_table$Adjusted_GVIF
+  } else {
+    vif_table <- data.frame(
+      Variable = names(vif_values),
+      VIF = as.numeric(vif_values),
+      Sqrt_VIF = sqrt(as.numeric(vif_values))
+    )
+  }
+
+  print(knitr::kable(vif_table, digits = 4,
+                     caption = "VIF and Square-Root VIF Results"))
+} else {
+  cat("VIF requires at least two explanatory variables in the selected model.\n")
+}
+```
+
+As general screening guidance, VIF values above 5 may deserve investigation, while values above 10 are often treated as a stronger warning. These are not universal cutoffs. The square-root VIF can be interpreted as the factor by which the standard error is inflated due to linear relationships with the other predictors, under the usual VIF interpretation.
+
+## B. Principal Component Analysis
+
+## 5.5 Standardize the eight explanatory variables
+
+PCA is conducted using all eight explanatory variables after standardization. Standardization places the variables on comparable scales before calculating the principal components.
+
+```{r pca-standardization}
+x_scaled <- scale(x_data)
+
+head(x_scaled)
+```
+
+## 5.6 Eigenvalues and eigenvectors of the correlation matrix
+
+```{r pca-eigen}
+pca_eigen <- eigen(cor(x_scaled))
+
+eigenvalue_table <- data.frame(
+  Principal_Component = paste0("PC", seq_along(pca_eigen$values)),
+  Eigenvalue = pca_eigen$values,
+  Proportion_Variance = pca_eigen$values / sum(pca_eigen$values),
+  Cumulative_Proportion = cumsum(pca_eigen$values / sum(pca_eigen$values))
+)
+
+knitr::kable(eigenvalue_table, digits = 5,
+             caption = "PCA Eigenvalues and Explained Variance") %>%
+  kableExtra::kable_styling(full_width = FALSE)
+
+eigenvector_table <- as.data.frame(pca_eigen$vectors)
+names(eigenvector_table) <- paste0("PC", seq_len(ncol(eigenvector_table)))
+eigenvector_table$Variable <- rownames(eigenvector_table)
+rownames(eigenvector_table) <- NULL
+
+knitr::kable(eigenvector_table, digits = 5,
+             caption = "PCA Eigenvectors / Component Loadings") %>%
+  kableExtra::kable_styling(full_width = TRUE)
+```
+
+## 5.7 Principal component explained variance plot
+
+```{r pca-scree}
+pca_summary <- prcomp(x_data, center = TRUE, scale. = TRUE)
+pca_variance <- pca_summary$sdev^2
+pca_proportion <- pca_variance / sum(pca_variance)
+
+scree_data <- data.frame(
+  Component = factor(
+    paste0("PC", seq_along(pca_proportion)),
+    levels = paste0("PC", seq_along(pca_proportion))
+  ),
+  Proportion = pca_proportion,
+  Cumulative = cumsum(pca_proportion)
+)
+
+ggplot(scree_data, aes(x = Component, y = Proportion)) +
+  geom_col(fill = "grey65") +
+  geom_line(aes(y = Cumulative, group = 1), color = "blue") +
+  geom_point(aes(y = Cumulative), color = "blue", size = 2) +
+  labs(
+    title = "PCA Scree Plot and Cumulative Explained Variance",
+    x = "Principal Component",
+    y = "Proportion of Variance"
+  ) +
+  theme_minimal()
+```
+
+## 5.8 Interpret principal component loadings
+
+Each principal component is a linear combination of the standardized explanatory variables. Variables with large absolute loadings contribute more strongly to a component. The sign indicates direction within that component; the overall sign of a principal component can be reversed without changing its meaning.
+
+Interpret the loading table by identifying which original variables have the largest absolute loadings for each of the leading components. The explained-variance table indicates how much of the total predictor variation is represented by each component.
+
+## 5.9 Regression using selected principal components
+
+As an illustration of PCA as a remedy for multicollinearity, retain the smallest number of principal components that explain at least 90% of the total variance in the eight predictors. This PCA regression is a supplementary model and does not replace the original FA7 model.
+
+```{r pca-regression}
+number_components <- which(cumsum(pca_proportion) >= 0.90)[1]
+
+pca_scores <- as.data.frame(pca_summary$x[, seq_len(number_components), drop = FALSE])
+names(pca_scores) <- paste0("PC", seq_len(number_components))
+pca_regression_data <- data.frame(
+  Compressive_Strength = concrete$Compressive_Strength,
+  pca_scores
+)
+
+pca_formula <- reformulate(
+  paste0("PC", seq_len(number_components)),
+  response = "Compressive_Strength"
+)
+
+pca_regression <- lm(pca_formula, data = pca_regression_data)
+
+cat("Number of components retained:", number_components, "\n")
+cat("Cumulative variance explained:",
+    sum(pca_proportion[seq_len(number_components)]), "\n")
+
+summary(pca_regression)
+```
+
+```{r pca-regression-comparison}
+pca_comparison <- data.frame(
+  Model = c("Original FA7 model", "PCA regression (90% variance rule)"),
+  Number_of_Predictors = c(
+    length(fa7_selected_predictors),
+    number_components
+  ),
+  R_squared = c(
+    summary(original_model)$r.squared,
+    summary(pca_regression)$r.squared
+  ),
+  Adjusted_R_squared = c(
+    summary(original_model)$adj.r.squared,
+    summary(pca_regression)$adj.r.squared
+  ),
+  Residual_SE = c(
+    summary(original_model)$sigma,
+    summary(pca_regression)$sigma
+  )
+)
+
+knitr::kable(pca_comparison, digits = 5,
+             caption = "Original FA7 Model and PCA Regression Comparison") %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+PCA can reduce multicollinearity because the principal components are mutually uncorrelated. It can also reduce dimensionality when a smaller number of components explain most of the predictor variation. However, principal components may be difficult to interpret in terms of the original concrete ingredients. PCA also prioritizes variation in the predictors, not necessarily prediction of the response. The PCA regression is therefore a supplementary comparison, not an automatic replacement for the FA7 model.
+
+# VI. Overall Model Evaluation and Conclusions
+
+## 6.1 Summary of diagnostic evidence
+
+Use the generated diagnostic plots and statistical tests to complete the interpretation. Do not state that a problem exists unless the corresponding evidence supports it.
+
+```{r diagnostic-summary}
+diagnostic_summary <- data.frame(
+  Diagnostic = c(
+    "Flagged observations",
+    "High leverage observations",
+    "Studentized residuals with absolute value > 3",
+    "Cook's Distance > 4/n",
+    "DFFITS beyond threshold",
+    "DFBETAS beyond threshold",
+    "COVRATIO outside screening limits",
+    "Breusch-Pagan test p-value"
+  ),
+  Result = c(
+    sum(diagnostic_table$Any_Flag),
+    sum(flag_leverage),
+    sum(flag_studentized),
+    sum(flag_cook),
+    sum(flag_dffits),
+    sum(flag_dfbeta),
+    sum(flag_covratio),
+    if (exists("bp_result")) signif(bp_result$p.value, 5) else NA
+  )
+)
+
+knitr::kable(diagnostic_summary, digits = 5,
+             caption = "Summary of Regression Diagnostic Results") %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+## 6.2 Overall technical discussion
+
+Address the following points using the actual output from this analysis:
+
+1. **Unusual and influential observations:** Identify any observations flagged by the diagnostic measures. Distinguish high-leverage observations from response outliers and discuss whether any cases materially affect the fitted coefficients.
+2. **Regression assumptions:** Use the Q-Q plot, histogram, residual-versus-fitted plot, spread-level plot, and Breusch-Pagan test to assess normality and constant error variance.
+3. **Nonlinearity:** Use CR plots, CERES plots where available, and the quadratic-model comparison to discuss whether the linear functional form is adequate.
+4. **Multicollinearity:** Discuss the correlation matrix and VIF results for the FA7 model. Use PCA loadings and explained variance to describe relationships among the eight explanatory variables.
+5. **Remedial approaches:** Discuss whether HC3 robust standard errors, the optional log-response model, quadratic terms, or PCA regression provide useful improvements. Do not claim improvement without supporting evidence.
+
+## 6.3 Final recommendation
+
+The FA7-selected model remains the starting model for FA8. The final recommendation should state whether the original model is adequate for interpretation and inference, identify its main limitations, and explain which diagnostic or remedial findings matter most. Any proposed change should be justified by diagnostic evidence and substantive reasoning. The absence of a diagnostic problem is a valid finding when supported by the results.
+
+
+# References
+
+UCI Machine Learning Repository. (n.d.). *Concrete Compressive Strength Dataset*. https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength
+
+Fox, J., & Weisberg, S. *An R Companion to Applied Regression*. https://socialsciences.mcmaster.ca/jfox/Books/Companion/
+
+---
+
+**End of Formative Assessment 8**
